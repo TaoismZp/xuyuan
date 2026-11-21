@@ -858,7 +858,9 @@ class WritingLoop:
         report = self.editorial_stop_guard.audit_initial(
             initial.get("findings"), manuscripts, self.state.get("editorial_stop_history", {}), scope=key)
         pending = [{"id": f["id"], "artifact_id": f["artifact_id"], "issue": f["issue"],
-                    "classification": f["edit_case"]["classification"]}
+                    "classification": f["edit_case"]["classification"],
+                    "target_paragraph_number": f["paragraph"],
+                    "target_quote": f["edit_case"]["baseline_quote"]}
                    for f in report["findings"] if f.get("status") == "OPEN" and isinstance(f.get("edit_case"), dict)]
         if pending and not report["holds"]:
             verification = self.call(key + "_editorial_confirmation", "editorial_confirmation", {
@@ -866,9 +868,23 @@ class WritingLoop:
                 "task": "Independently reconstruct the logic from the original text and evidence before judging "
                         "each allegation. Return {findings:[{id, verdict, quote, reason}]}. Use CONFIRMED only "
                         "for a material and demonstrable defect. Use PREFERENCE_ONLY for cosmetic or subjective "
-                        "proposals and UNVERIFIED for unproven claims. Include one exact original quote and a "
+                        "proposals and UNVERIFIED for unproven claims. Use an exact quote from the target "
+                        "paragraph for the quote field; explain supporting context from other paragraphs in the reason. Include a "
                         "concrete reason for each. No proposed rewrites or reader acceptance scores."})
-            self.editorial_stop_guard.corroborate(report, parse_object(verification["text"]), manuscripts)
+
+            def reanchor(items):
+                response = self.call(key + "_editorial_confirmation_reanchor", "editorial_confirmation_reanchor", {
+                    "allegations": items, "source_evidence": source_evidence,
+                    "task": "The earlier confirmation cited another paragraph in the same artifact. Assess whether "
+                            "the supporting passage actually supports the same material defect in the frozen target. "
+                            "Return {findings:[{id, verdict, quote, reason}]} for the supplied ids only. Copy the "
+                            "exact target_quote into quote. Confirm only if the reason can link the supporting "
+                            "passage to the claim in that quote. Use PREFERENCE_ONLY for subjective preferences "
+                            "or UNVERIFIED when the evidence cannot establish the defect. Do not propose edits."})
+                return parse_object(response["text"])
+
+            self.editorial_stop_guard.corroborate(report, parse_object(verification["text"]), manuscripts,
+                                                 reanchor=reanchor)
         report["review_sha256"] = digest(reviewed["text"].encode())
         self.write(receipt, json_bytes(report))
         return report

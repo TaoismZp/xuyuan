@@ -173,6 +173,49 @@ class EditorialStopGateTests(unittest.TestCase):
         self.assertEqual(output["disposition"], "KEEP_NO_CHURN")
         self.assertEqual(output["findings"][0]["status"], "KEEP")
 
+    def test_cross_paragraph_confirmation_needs_direct_evidence_before_revise(self):
+        supportive = "复盘记录说明下单时还没有看到七十元的价格。"
+        manuscripts = {ART: TEXT + "\n\n" + supportive}
+        original = finding()
+        initial = self.audit([original], manuscripts=manuscripts)
+        reply = {"findings": [{"id": "bad_path", "verdict": "CONFIRMED", "quote": supportive,
+                               "reason": "The later record confirms what was unknown at order time."}]}
+        target = original["edit_case"]["baseline_quote"]
+        for verdict, quote, expected in (("CONFIRMED", target, "PASS_SCOPED"),
+                                          ("UNVERIFIED", target, "HOLD_UNVERIFIED"),
+                                          ("CONFIRMED", supportive, None)):
+            with self.subTest(verdict=verdict, quote=quote):
+                report = copy.deepcopy(initial)
+                reanchor = unittest.mock.Mock(return_value={"findings": [{"id": "bad_path", "verdict": verdict,
+                    "quote": quote, "reason": "The later record relates to information at the stated order time."}]})
+                if expected is None:
+                    with self.assertRaisesRegex(ValueError, "EDITORIAL_CONFIRMATION_REANCHOR_MISMATCH"):
+                        gate.corroborate(report, reply, manuscripts, reanchor=reanchor)
+                else:
+                    gate.corroborate(report, reply, manuscripts, reanchor=reanchor)
+                    self.assertEqual(report["disposition"], expected)
+                    self.assertEqual(report["confirmation"][0]["quote"], target)
+                    self.assertEqual(report["confirmation_reanchors"][0]["supporting_paragraph_number"], 4)
+                    self.assertEqual(report["findings"][0]["paragraph"], 2)
+                reanchor.assert_called_once()
+                item, = reanchor.call_args.args[0]
+                self.assertEqual(item["target_quote"], target)
+                self.assertEqual(item["supporting_quote"], supportive)
+
+    def test_reanchor_requires_one_locatable_same_artifact_supporting_quote(self):
+        supportive = "复盘记录说明下单时还没有看到七十元的价格。"
+        reply = {"findings": [{"id": "bad_path", "verdict": "CONFIRMED", "quote": supportive,
+                               "reason": "The later record confirms what was unknown at order time."}]}
+        examples = ({ART: TEXT}, {ART: TEXT, "chapter_4": supportive},
+                    {ART: TEXT + "\n\n" + supportive + "\n\n" + supportive})
+        for manuscripts in examples:
+            with self.subTest(manuscripts=manuscripts):
+                output = self.audit([finding()], manuscripts=manuscripts)
+                reanchor = unittest.mock.Mock()
+                with self.assertRaisesRegex(ValueError, "EDITORIAL_CONFIRMATION_QUOTE_UNLOCATED"):
+                    gate.corroborate(output, reply, manuscripts, reanchor=reanchor)
+                reanchor.assert_not_called()
+
     def test_whitespace_only_rewrite_is_not_quality_gain(self):
         self.assertEqual(gate.verify_edit_result("文字 有 证据", "文 字有证据")["status"],
                          "HOLD_NO_SUBSTANTIVE_CHANGE")
@@ -329,13 +372,15 @@ class EditorialInvocationTests(unittest.TestCase):
                     source = request["payload"]["source_evidence"]
                     if source["texts"]["sources/native_001.md"] != fixture.NATIVE:
                         raise AssertionError("The chapter reviewer did not receive the frozen source")
-                if role == "editorial_confirmation":
+                if role in {"editorial_confirmation", "editorial_confirmation_reanchor"}:
                     self.calls.append(role)
+                    quote = ("A reader needs a justified decision." if role == "editorial_confirmation"
+                             else "2 + 2 = 5")
                     rows = [{"id": allegation["id"], "verdict": "CONFIRMED",
-                             "quote": "2 + 2 = 5", "reason": "Counting two pairs gives four and contradicts five."}
+                             "quote": quote, "reason": "A decision based on five items fails because there are only four."}
                             for allegation in request["payload"]["allegations"]]
                     return fixture.writer_test.loop.transport.ModelResult(
-                        "fixture-confirmation", "fixture-model", json.dumps({"findings": rows}),
+                        "fixture-" + role, "fixture-model", json.dumps({"findings": rows}),
                         {"input_tokens": 10, "output_tokens": 10}, "scripted_fixture")
                 reply = super().generate(instructions, prompt, max_output_tokens)
                 if role == "front_matter":
@@ -370,7 +415,10 @@ class EditorialInvocationTests(unittest.TestCase):
         self.assertTrue((project / "front.md").read_text().startswith("# Preface\n"))
         self.assertIn(fixture.writer_test.DRAFT.strip(), [p.read_text().strip() for p in (project / "chapters").glob("*.md")])
         self.assertEqual((project / "sources/native_001.md").read_text(), fixture.NATIVE)
-        self.assertLess(model.calls.index("editorial_confirmation"), model.calls.index("revise"))
+        self.assertLess(model.calls.index("editorial_confirmation"),
+                        model.calls.index("editorial_confirmation_reanchor"))
+        self.assertLess(model.calls.index("editorial_confirmation_reanchor"), model.calls.index("revise"))
+        self.assertEqual(model.calls.count("editorial_confirmation_reanchor"), 1)
         self.assertEqual(model.calls.count("revise"), 1)
         self.assertEqual(model.calls.count("source_evidence_review"), 2)
         self.assertTrue((project / "reader_reviews/alpha_source_0_evidence.first.json").is_file())

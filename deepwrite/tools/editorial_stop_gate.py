@@ -150,23 +150,60 @@ def audit_initial(findings, manuscripts, history=None, *, scope=None):
             "quality_improvement": "UNVERIFIED"}
 
 
-def corroborate(proposal, reply, manuscripts):
-    """Check an independent model call's evidence before proposals may drive work."""
-    proposals = {f["id"]: f for f in proposal["findings"]
-                 if f.get("status") == "OPEN" and isinstance(f.get("edit_case"), dict)}
+def confirmation_rows(reply, expected_ids):
     rows = reply.get("findings") if isinstance(reply, dict) else None
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise ValueError("EDITORIAL_CONFIRMATION_RESULT_INVALID")
-    if len(rows) != len(proposals) or {row.get("id") for row in rows} != proposals.keys():
+    if any(not isinstance(row.get("id"), str) for row in rows):
+        raise ValueError("EDITORIAL_CONFIRMATION_SET_MISMATCH")
+    if len(rows) != len(expected_ids) or {row["id"] for row in rows} != expected_ids:
         raise ValueError("EDITORIAL_CONFIRMATION_SET_MISMATCH")
     for row in rows:
-        issue = proposals[row["id"]]
         verdict, quote = row.get("verdict"), row.get("quote")
-        if verdict not in {"CONFIRMED", "PREFERENCE_ONLY", "UNVERIFIED"} or not substantive(row.get("reason")):
+        if verdict not in ("CONFIRMED", "PREFERENCE_ONLY", "UNVERIFIED") or not substantive(row.get("reason")):
             raise ValueError("EDITORIAL_CONFIRMATION_EVIDENCE_MISSING")
-        paragraph = paragraphs(manuscripts[issue["artifact_id"]])[issue["paragraph"] - 1]
-        if not isinstance(quote, str) or len(quote.strip()) < 8 or quote not in paragraph:
+        if not isinstance(quote, str) or len(quote.strip()) < 8:
             raise ValueError("EDITORIAL_CONFIRMATION_QUOTE_UNLOCATED")
+    return rows
+
+
+def corroborate(proposal, reply, manuscripts, *, reanchor=None):
+    """Require a direct quote, with one review of cited supporting context when needed."""
+    proposals = {f["id"]: f for f in proposal["findings"]
+                 if f.get("status") == "OPEN" and isinstance(f.get("edit_case"), dict)}
+    rows = confirmation_rows(reply, proposals.keys())
+    misplaced = {}
+    for row in rows:
+        issue = proposals[row["id"]]
+        parts = paragraphs(manuscripts[issue["artifact_id"]])
+        target = issue["paragraph"]
+        quote = row["quote"]
+        if quote in parts[target - 1]:
+            continue
+        matches = [i for i, paragraph in enumerate(parts, 1) if quote in paragraph]
+        if reanchor is None or row["verdict"] != "CONFIRMED" or len(matches) != 1:
+            raise ValueError("EDITORIAL_CONFIRMATION_QUOTE_UNLOCATED")
+        supporting = matches[0]
+        misplaced[row["id"]] = {
+            "id": row["id"], "artifact_id": issue["artifact_id"], "issue": issue["issue"],
+            "target_paragraph_number": target, "target_paragraph": parts[target - 1],
+            "target_quote": issue["edit_case"]["baseline_quote"],
+            "supporting_paragraph_number": supporting, "supporting_paragraph": parts[supporting - 1],
+            "supporting_quote": quote, "previous_reason": row["reason"],
+        }
+
+    if misplaced:
+        fixed = confirmation_rows(reanchor(list(misplaced.values())), misplaced.keys())
+        for row in fixed:
+            if row["quote"] != misplaced[row["id"]]["target_quote"]:
+                raise ValueError("EDITORIAL_CONFIRMATION_REANCHOR_MISMATCH")
+        replacement = {row["id"]: row for row in fixed}
+        rows = [replacement.get(row["id"], row) for row in rows]
+        proposal["confirmation_reanchors"] = list(misplaced.values())
+
+    for row in rows:
+        issue = proposals[row["id"]]
+        verdict = row["verdict"]
         if verdict == "PREFERENCE_ONLY" and issue["edit_case"]["classification"] in P2:
             issue.update(status="KEEP", reason="Separate review found no material reader harm: " + row["reason"])
         elif verdict != "CONFIRMED":
